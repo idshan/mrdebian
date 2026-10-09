@@ -49,6 +49,7 @@ Selepas pemasangan, skrip meminta nama pengguna dan tempoh akaun dalam hari, kem
 - UUID berasingan untuk setiap pengguna
 - Tempoh akaun berdasarkan bilangan hari
 - Pembersihan akaun tamat tempoh setiap hari
+- Fail2ban untuk melindungi login SSH daripada cubaan berulang
 - Firewall UFW membuka OpenSSH, port 80 dan 443
 - Halaman web asas sebagai penyamaran pada laluan `/`
 
@@ -73,6 +74,7 @@ Selepas pemasangan:
 6. Restart Service
 7. Tukar Domain + Pasang SSL
 8. Pasang / Perbaharui Sijil SSL
+9. Status Fail2ban SSH
 0. Keluar
 ```
 
@@ -111,6 +113,18 @@ Akaun, UUID dan tarikh tamat dikekalkan. Ambil pautan baharu melalui pilihan **4
 Pilih **8** atau jalankan `menu ssl` untuk pasang/perbaharui sijil domain semasa. Nginx dimuat semula selepas sijil berjaya dipasang, termasuk pembaharuan automatik melalui deploy hook Certbot. Pembaharuan manual menggunakan `--force-renewal`; elakkan menjalankannya berulang kali kerana had Let's Encrypt.
 
 DNS A/AAAA mesti menunjuk ke VPS yang betul dan port 80 mesti boleh dicapai. Jika menggunakan Cloudflare, gunakan DNS only semasa pengeluaran sijil.
+
+## Fail2ban
+
+Pemasangan baharu dan arahan `update` memasang serta mengaktifkan Fail2ban untuk SSH. Tetapan: 5 kegagalan login dalam 10 minit menyebabkan IP disekat selama 1 jam. Backend `systemd` membaca journal SSH; tindakan UFW menyekat IP penyerang pada semua port. Fail khusus `/etc/fail2ban/jail.d/mrdebian.local` digunakan tanpa menggantikan jail lain. Konfigurasi diuji sebelum servis dimulakan semula.
+
+```bash
+menu fail2ban-install       # Pasang/terapkan perlindungan SSH
+menu fail2ban-status        # Status dan IP yang disekat (pilihan 9)
+fail2ban-client set sshd unbanip IP_ANDA  # Buka sekatan IP tertentu
+```
+
+Perlindungan login panel web akan memerlukan filter dan log kegagalan login panel apabila panel itu dibina. Fail2ban yang ditambah sekarang melindungi SSH.
 
 ## Aplikasi klien
 

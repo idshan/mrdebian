@@ -12,6 +12,7 @@ XRAY_CONFIG="/usr/local/etc/xray/config.json"
 MANAGER="/usr/local/sbin/vless-manager"
 NGINX_SITE="/etc/nginx/sites-available/vless-ws"
 WEBROOT="/var/www/vless-ws"
+FAIL2BAN_JAIL="/etc/fail2ban/jail.d/mrdebian.local"
 XRAY_PORT=10000
 XHTTP_PORT=10001
 WS_NTLS_PORT=10002
@@ -45,6 +46,50 @@ load_env() {
   WS_NTLS_PATH="${WS_NTLS_PATH:-${WS_PATH}-ntls}"
   HUP_PATH="${HUP_PATH:-${WS_PATH}-hup}"
   XHTTP_NTLS_PATH="${XHTTP_NTLS_PATH:-${WS_PATH}-xhttp-ntls}"
+}
+
+install_fail2ban() {
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get install -y fail2ban python3-systemd ufw
+  install -d -m 755 "$(dirname "${FAIL2BAN_JAIL}")"
+  local backup="" candidate
+  candidate="$(mktemp)"
+  if [[ -f "${FAIL2BAN_JAIL}" ]]; then
+    backup="$(mktemp)"
+    cp -p "${FAIL2BAN_JAIL}" "${backup}"
+  fi
+  # Backend journal untuk Ubuntu/Debian tanpa /var/log/auth.log.
+  # UFW menyekat IP penyerang walaupun port SSH ditukar.
+  cat > "${candidate}" <<'EOF'
+[sshd]
+enabled = true
+backend = systemd
+banaction = ufw
+maxretry = 5
+findtime = 10m
+bantime = 1h
+ignoreip = 127.0.0.1/8 ::1
+EOF
+  install -m 644 "${candidate}" "${FAIL2BAN_JAIL}"
+  rm -f "${candidate}"
+  if ! fail2ban-client -t; then
+    if [[ -n "${backup}" ]]; then
+      cp -p "${backup}" "${FAIL2BAN_JAIL}"
+      rm -f "${backup}"
+    else
+      rm -f "${FAIL2BAN_JAIL}"
+    fi
+    die "Konfigurasi Fail2ban gagal; fail jail asal dikekalkan."
+  fi
+  [[ -z "${backup}" ]] || rm -f "${backup}"
+  systemctl enable fail2ban
+  systemctl restart fail2ban
+  echo "Fail2ban SSH aktif: 5 kegagalan dalam 10 minit, sekatan 1 jam."
+}
+
+fail2ban_status() {
+  command -v fail2ban-client >/dev/null 2>&1 || die "Fail2ban belum dipasang. Jalankan menu fail2ban-install."
+  fail2ban-client status sshd
 }
 
 install_xray() {
@@ -455,6 +500,7 @@ update_manager() {
   fi
   ln -sfn "${MANAGER}" /usr/local/bin/menu
   install_renewal_hook
+  install_fail2ban
   echo "Menu dikemas kini. Jalankan: menu"
 }
 
@@ -753,6 +799,7 @@ EOF
   ufw allow 443/tcp >/dev/null
   ufw allow 8080/tcp >/dev/null
   ufw --force enable >/dev/null
+  install_fail2ban
 
   echo -e "${green}Pemasangan TLS berjaya.${reset}"
   echo "Jalankan menu menggunakan: menu"
@@ -778,6 +825,7 @@ menu() {
       echo " 6. Restart Service"
       echo " 7. Tukar Domain + Pasang SSL"
       echo " 8. Pasang / Perbaharui Sijil SSL"
+      echo " 9. Status Fail2ban SSH"
       echo " 0. Keluar"
     fi
     echo "======================================"
@@ -803,6 +851,7 @@ menu() {
           ;;
         7) change_domain ;;
         8) manage_certificate ;;
+        9) fail2ban_status ;;
         0) exit 0 ;;
         *) echo "Pilihan tidak sah." ;;
       esac
@@ -824,7 +873,9 @@ case "${1:-menu}" in
   domain) change_domain ;;
   ssl) manage_certificate ;;
   update) update_manager ;;
+  fail2ban-install) install_fail2ban ;;
+  fail2ban-status) fail2ban_status ;;
   menu) menu ;;
-  *) die "Arahan: $0 [install|add|delete|list|link|purge|collect|rebuild|domain|ssl|update|menu]" ;;
+  *) die "Arahan: $0 [install|add|delete|list|link|purge|collect|rebuild|domain|ssl|update|fail2ban-install|fail2ban-status|menu]" ;;
 esac
 

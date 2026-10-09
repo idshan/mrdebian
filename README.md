@@ -57,7 +57,7 @@ Selepas pemasangan, skrip meminta nama pengguna dan tempoh akaun dalam hari, kem
 Buka menu selepas pemasangan:
 
 ```bash
-vless-manager
+menu
 ```
 
 Pilihan menu:
@@ -71,6 +71,8 @@ Selepas pemasangan:
 4. Papar Link User
 5. Padam Akaun Tamat Tempoh
 6. Restart Service
+7. Tukar Domain + Pasang SSL
+8. Pasang / Perbaharui Sijil SSL
 0. Keluar
 ```
 
@@ -79,12 +81,36 @@ Selepas pemasangan:
 Menu juga boleh dipanggil tanpa membuka paparan utama:
 
 ```bash
-vless-manager add       # Tambah pengguna dan tetapkan bilangan hari
-vless-manager delete    # Padam pengguna
-vless-manager list      # Senaraikan pengguna dan tarikh tamat
-vless-manager link      # Paparkan semula pautan pengguna
-vless-manager purge     # Padam semua akaun yang telah tamat
+menu add       # Tambah pengguna dan tetapkan bilangan hari
+menu delete    # Padam pengguna
+menu list      # Senaraikan pengguna dan tarikh tamat
+menu link      # Paparkan semula pautan pengguna
+menu purge     # Padam semua akaun yang telah tamat
+menu domain    # Tukar domain dan pasang sijil SSL
+menu ssl       # Pasang/perbaharui sijil domain semasa
 ```
+
+## Kemas kini pemasangan sedia ada
+
+Jalankan sebagai root untuk memasang menu baharu tanpa pemasangan semula:
+
+```bash
+wget -O /root/mrdebian-update.sh https://raw.githubusercontent.com/idshan/mrdebian/main/install.sh
+bash /root/mrdebian-update.sh update
+menu
+```
+
+Arahan lama `vless-manager` masih boleh digunakan.
+
+## Tukar domain dan sijil SSL
+
+Pilih **7** atau jalankan `menu domain`. Masukkan domain baharu dan address klien/CDN. Skrip mengeluarkan sijil Let's Encrypt terlebih dahulu, kemudian menguji konfigurasi Nginx sebelum menerapkan domain. Jika sijil gagal, domain asal dikekalkan; jika penerapan gagal, konfigurasi asal dipulihkan daripada backup dalam `/etc/vless-ws/domain-backup.*`.
+
+Akaun, UUID dan tarikh tamat dikekalkan. Ambil pautan baharu melalui pilihan **4** dan import semula ke aplikasi klien kerana SNI/Host telah berubah. Address yang sama dengan domain lama mengikut domain baharu secara lalai; address CDN tersuai dikekalkan melainkan diubah.
+
+Pilih **8** atau jalankan `menu ssl` untuk pasang/perbaharui sijil domain semasa. Nginx dimuat semula selepas sijil berjaya dipasang, termasuk pembaharuan automatik melalui deploy hook Certbot. Pembaharuan manual menggunakan `--force-renewal`; elakkan menjalankannya berulang kali kerana had Let's Encrypt.
+
+DNS A/AAAA mesti menunjuk ke VPS yang betul dan port 80 mesti boleh dicapai. Jika menggunakan Cloudflare, gunakan DNS only semasa pengeluaran sijil.
 
 ## Aplikasi klien
 
@@ -105,7 +131,7 @@ Tetapan yang dihasilkan menggunakan `security=tls`, `type=ws`, domain sebagai SN
 | Tetapan domain/server | `/etc/vless-ws/server.env` |
 | Konfigurasi Xray | `/usr/local/etc/xray/config.json` |
 | Konfigurasi Nginx | `/etc/nginx/sites-available/vless-ws` |
-| Program menu | `/usr/local/sbin/vless-manager` |
+| Program menu | `/usr/local/bin/menu` (alias kepada `/usr/local/sbin/vless-manager`) |
 | Jadual pembersihan akaun | `/etc/cron.d/vless-expiry` |
 
 ## Pemeriksaan servis
@@ -122,3 +148,4 @@ Jika sijil gagal dikeluarkan, pastikan domain sudah menunjuk ke IP VPS, port 80 
 ## Perhatian
 
 Skrip ini direka untuk **VPS kosong**. Ia boleh menggantikan konfigurasi Nginx dan Xray sedia ada. Gunakan hanya pada server milik sendiri atau server yang anda dibenarkan urus. Simpan pautan dan UUID pengguna dengan selamat.
+

@@ -354,6 +354,110 @@ purge_expired() {
   fi
 }
 
+valid_domain() {
+  local label
+  [[ ${#1} -le 253 && "$1" == *.* && "$1" != *..* && "$1" != *. ]] || return 1
+  local -a labels
+  IFS=. read -r -a labels <<< "$1"
+  for label in "${labels[@]}"; do
+    [[ ${#label} -le 63 && "${label}" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$ ]] || return 1
+  done
+  [[ "${labels[-1]}" =~ ^[A-Za-z]{2,}$ ]]
+}
+
+install_renewal_hook() {
+  install -d -m 755 /etc/letsencrypt/renewal-hooks/deploy
+  cat > /etc/letsencrypt/renewal-hooks/deploy/vless-nginx <<'EOF'
+#!/usr/bin/env bash
+set -e
+nginx -t
+systemctl reload nginx
+EOF
+  chmod 755 /etc/letsencrypt/renewal-hooks/deploy/vless-nginx
+}
+
+issue_certificate() {
+  local email
+  local -a args=(certonly --webroot -w "${WEBROOT}" -d "${DOMAIN}"
+    --cert-name "${DOMAIN}" --non-interactive --agree-tos)
+  [[ "${1:-}" != renew ]] || args+=(--force-renewal)
+  read -r -p "Email Let's Encrypt (boleh kosong): " email
+  if [[ -n "${email}" ]]; then
+    args+=(--email "${email}")
+  else
+    args+=(--register-unsafely-without-email)
+  fi
+  certbot "${args[@]}"
+}
+
+manage_certificate() {
+  load_env
+  echo "Domain SSL: ${DOMAIN}"
+  echo "Pastikan DNS menunjuk ke VPS dan port 80 boleh dicapai."
+  if ! issue_certificate renew; then
+    echo "Sijil gagal dikeluarkan. Konfigurasi domain dikekalkan." >&2
+    return 0
+  fi
+  install_renewal_hook
+  nginx -t
+  systemctl reload nginx
+  echo "Sijil SSL berjaya dipasang/diperbaharui."
+}
+
+change_domain() (
+  load_env
+  local old_domain="${DOMAIN}" new_domain new_address backup config key
+  read -r -p "Domain baharu [${DOMAIN}]: " new_domain
+  new_domain="${new_domain:-${DOMAIN}}"
+  valid_domain "${new_domain}" || die "Format domain tidak sah."
+  new_address="${CLIENT_ADDRESS}"
+  [[ "${CLIENT_ADDRESS}" != "${old_domain}" ]] || new_address="${new_domain}"
+  read -r -p "Address klien/CDN [${new_address}]: " CLIENT_ADDRESS
+  CLIENT_ADDRESS="${CLIENT_ADDRESS:-${new_address}}"
+  [[ "${CLIENT_ADDRESS}" =~ ^[A-Za-z0-9.-]+$ ]] || die "Address klien tidak sah."
+  echo "Pastikan DNS ${new_domain} menunjuk ke VPS dan port 80 boleh dicapai."
+  DOMAIN="${new_domain}"
+  # Nginx sedia ada mempunyai default server port 80 untuk cabaran ACME.
+  if ! issue_certificate; then
+    echo "SSL gagal. Domain dan konfigurasi asal dikekalkan." >&2
+    return 0
+  fi
+  backup="$(mktemp -d "${APP_DIR}/domain-backup.XXXXXX")"
+  cp -p "${ENV_FILE}" "${backup}/server.env"
+  cp -p "${NGINX_SITE}" "${backup}/nginx"
+  rollback_domain() {
+    cp -p "${backup}/server.env" "${ENV_FILE}"
+    cp -p "${backup}/nginx" "${NGINX_SITE}"
+    nginx -t && systemctl reload nginx || true
+    echo "Perubahan gagal; konfigurasi asal dipulihkan. Backup: ${backup}" >&2
+  }
+  trap 'rollback_domain' ERR
+  config="$(cat "${NGINX_SITE}")"
+  printf '%s\n' "${config//"${old_domain}"/"${DOMAIN}"}" > "${NGINX_SITE}"
+  nginx -t
+  # Simpan semua tetapan laluan menggunakan shell quoting yang selamat.
+  for key in DOMAIN CLIENT_ADDRESS WS_PATH XRAY_PORT XHTTP_PATH WS_NTLS_PATH HUP_PATH XHTTP_NTLS_PATH; do
+    printf '%s=%q\n' "${key}" "${!key}"
+  done > "${ENV_FILE}"
+  chmod 600 "${ENV_FILE}"
+  systemctl reload nginx
+  trap - ERR
+  install_renewal_hook
+  echo "Domain dan SSL berjaya ditukar kepada ${DOMAIN}."
+  echo "Akaun/UUID dikekalkan. Ambil pautan baharu melalui menu link."
+  echo "Backup konfigurasi asal: ${backup}"
+)
+
+update_manager() {
+  load_env
+  if [[ "$(readlink -f "$0")" != "$(readlink -f "${MANAGER}")" ]]; then
+    install -m 700 "$0" "${MANAGER}"
+  fi
+  ln -sfn "${MANAGER}" /usr/local/bin/menu
+  install_renewal_hook
+  echo "Menu dikemas kini. Jalankan: menu"
+}
+
 show_user_link() {
   load_env
   local name row uuid expiry link_choice
@@ -630,6 +734,7 @@ EOF
   cp -f "$0" "${MANAGER}"
   chmod 700 "${MANAGER}"
   ln -sfn "${MANAGER}" /usr/local/bin/menu
+  install_renewal_hook
 
   cat > /etc/cron.d/vless-expiry <<EOF
 15 0 * * * root ${MANAGER} purge >/dev/null 2>&1
@@ -671,6 +776,8 @@ menu() {
       echo " 4. Papar Link User"
       echo " 5. Padam Akaun Tamat Tempoh"
       echo " 6. Restart Service"
+      echo " 7. Tukar Domain + Pasang SSL"
+      echo " 8. Pasang / Perbaharui Sijil SSL"
       echo " 0. Keluar"
     fi
     echo "======================================"
@@ -694,6 +801,8 @@ menu() {
           systemctl restart xray nginx
           echo "Servis telah dimulakan semula."
           ;;
+        7) change_domain ;;
+        8) manage_certificate ;;
         0) exit 0 ;;
         *) echo "Pilihan tidak sah." ;;
       esac
@@ -712,6 +821,10 @@ case "${1:-menu}" in
   purge) purge_expired ;;
   collect) collect_usage ;;
   rebuild) rebuild_xray ;;
+  domain) change_domain ;;
+  ssl) manage_certificate ;;
+  update) update_manager ;;
   menu) menu ;;
-  *) die "Arahan: $0 [install|add|delete|list|link|purge|collect|rebuild|menu]" ;;
+  *) die "Arahan: $0 [install|add|delete|list|link|purge|collect|rebuild|domain|ssl|update|menu]" ;;
 esac
+

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# VLESS WebSocket TLS Manager — pemasangan dari VPS kosong.
-# Sokongan: Ubuntu 22.04/24.04 dan Debian 11/12.
+# MrDebian Smart VPN Installer V4 / Network Control System
+# Supported: Ubuntu 22.04/24.04 and Debian 11/12.
 
 APP_DIR="/etc/vless-ws"
 DB_FILE="${APP_DIR}/users.tsv"
@@ -94,8 +94,16 @@ fail2ban_status() {
 
 install_xray() {
   if ! command -v xray >/dev/null 2>&1; then
-    bash <(curl -fsSL \
-      https://github.com/XTLS/Xray-install/raw/main/install-release.sh) install
+    (
+      umask 077
+      local upstream
+      upstream=$(mktemp)
+      trap 'rm -f -- "$upstream"' EXIT
+      curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fLSs --connect-timeout 15 --max-time 120 \
+        https://raw.githubusercontent.com/XTLS/Xray-install/main/install-release.sh -o "$upstream"
+      bash -n "$upstream"
+      bash "$upstream" install
+    )
   fi
 }
 
@@ -343,6 +351,7 @@ delete_user() {
   local name temp
 
   read -r -p "Nama pengguna yang mahu dipadam: " name
+  valid_name "$name" || die "Nama pengguna tidak sah."
   grep -q "^${name}"$'\t' "${DB_FILE}" 2>/dev/null ||
     die "Pengguna tidak ditemui."
 
@@ -425,7 +434,7 @@ issue_certificate() {
   local email
   local -a args=(certonly --webroot -w "${WEBROOT}" -d "${DOMAIN}"
     --cert-name "${DOMAIN}" --non-interactive --agree-tos)
-  [[ "${1:-}" != renew ]] || args+=(--force-renewal)
+  if [[ "${1:-}" == renew ]]; then args+=(--force-renewal); else args+=(--keep-until-expiring); fi
   read -r -p "Email Let's Encrypt (boleh kosong): " email
   if [[ -n "${email}" ]]; then
     args+=(--email "${email}")
@@ -437,30 +446,57 @@ issue_certificate() {
 
 manage_certificate() {
   load_env
-  echo "Domain SSL: ${DOMAIN}"
-  echo "Pastikan DNS menunjuk ke VPS dan port 80 boleh dicapai."
-  if ! issue_certificate renew; then
-    echo "Sijil gagal dikeluarkan. Konfigurasi domain dikekalkan." >&2
-    return 0
-  fi
+  local choice confirm
+  md_head 'CERTIFICATE CENTER'
+  md_info 'DOMAIN' "$DOMAIN"
+  md_cert_info "$DOMAIN"
+  md_section 'TLS MANAGEMENT'
+  md_item 1 'Install / reissue if due'
+  md_item 2 'Renew existing certificate if due'
+  md_item 3 'Force renewal (rate limits apply)'
+  md_item 0 'Back'
+  md_rule
+  read -r -p ' MRDEBIAN > Select: ' choice || return 0
+  case "$choice" in
+    1|01)
+      if ! md_dns "$DOMAIN" || ! issue_certificate; then md_fail 'Certificate issuance failed.'; return 0; fi ;;
+    2|02)
+      if ! certbot renew --cert-name "$DOMAIN"; then md_fail 'Renewal failed. Check DNS or install first.'; return 0; fi ;;
+    3|03)
+      md_warn "Let's Encrypt rate limits apply."
+      read -r -p ' Force renewal now? [y/N]: ' confirm || return 0
+      [[ "$confirm" =~ ^[Yy]$ ]] || return 0
+      if ! md_dns "$DOMAIN" || ! issue_certificate renew; then md_fail 'Forced renewal failed.'; return 0; fi ;;
+    0|00) return 0 ;;
+    *) md_warn 'Invalid choice'; return 0 ;;
+  esac
   install_renewal_hook
-  nginx -t
-  systemctl reload nginx
-  echo "Sijil SSL berjaya dipasang/diperbaharui."
+  if nginx -t && systemctl reload nginx; then
+    md_ok 'Nginx reloaded. Current certificate status:'
+    md_cert_info "$DOMAIN"
+  else md_fail 'Nginx reload failed. Check configuration.'; fi
 }
 
 change_domain() (
   load_env
-  local old_domain="${DOMAIN}" new_domain new_address backup config key
+  local old_domain="${DOMAIN}" new_domain new_address backup config key confirm
+  md_head 'DOMAIN MANAGEMENT'
+  md_info 'CURRENT' "$old_domain"
+  md_warn 'Existing accounts and UUIDs will be retained.'
   read -r -p "Domain baharu [${DOMAIN}]: " new_domain
   new_domain="${new_domain:-${DOMAIN}}"
+  new_domain="${new_domain,,}"
   valid_domain "${new_domain}" || die "Format domain tidak sah."
   new_address="${CLIENT_ADDRESS}"
   [[ "${CLIENT_ADDRESS}" != "${old_domain}" ]] || new_address="${new_domain}"
   read -r -p "Address klien/CDN [${new_address}]: " CLIENT_ADDRESS
   CLIENT_ADDRESS="${CLIENT_ADDRESS:-${new_address}}"
   [[ "${CLIENT_ADDRESS}" =~ ^[A-Za-z0-9.-]+$ ]] || die "Address klien tidak sah."
-  echo "Pastikan DNS ${new_domain} menunjuk ke VPS dan port 80 boleh dicapai."
+  md_section 'NEW DOMAIN & TLS'
+  md_dns "$new_domain" || { md_fail 'DNS check failed. Original domain retained.'; return 0; }
+  md_info 'NEW CLIENT' "$CLIENT_ADDRESS"
+  read -r -p ' Apply new domain and certificate? [y/N]: ' confirm || return 0
+  [[ "$confirm" =~ ^[Yy]$ ]] || return 0
   DOMAIN="${new_domain}"
   # Nginx sedia ada mempunyai default server port 80 untuk cabaran ACME.
   if ! issue_certificate; then
@@ -488,7 +524,8 @@ change_domain() (
   systemctl reload nginx
   trap - ERR
   install_renewal_hook
-  echo "Domain dan SSL berjaya ditukar kepada ${DOMAIN}."
+  md_ok "Domain changed to ${DOMAIN}"
+  md_cert_info "$DOMAIN"
   echo "Akaun/UUID dikekalkan. Ambil pautan baharu melalui menu link."
   echo "Backup konfigurasi asal: ${backup}"
 )
@@ -496,6 +533,8 @@ change_domain() (
 update_manager() {
   load_env
   if [[ "$(readlink -f "$0")" != "$(readlink -f "${MANAGER}")" ]]; then
+    bash -n "$0"
+    if [[ -f "$MANAGER" ]]; then cp -p -- "$MANAGER" "$MANAGER.bak.$(date +%s)"; fi
     install -m 700 "$0" "${MANAGER}"
   fi
   ln -sfn "${MANAGER}" /usr/local/bin/menu
@@ -549,43 +588,254 @@ show_user_link() {
   echo "======================================"
 }
 
-install_server() {
+
+# MRDEBIAN SMART VPN / V4 - terminal interface and deployment helpers.
+MD_VERSION=4.0.0
+MD_C='' MD_G='' MD_Y='' MD_R='' MD_D='' MD_B='' MD_N=''
+MD_WIDTH=36 MD_STAGE=0 MD_LOG=''
+md_init() {
+  local cols=36
+  if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then
+    cols=$(tput cols 2>/dev/null || printf '36')
+    [[ "$cols" =~ ^[0-9]+$ ]] || cols=36
+    if [[ -z ${NO_COLOR:-} ]]; then
+      MD_C=$'\033[38;5;45m' MD_G=$'\033[38;5;84m' MD_Y=$'\033[38;5;220m'
+      MD_R=$'\033[38;5;203m' MD_D=$'\033[90m' MD_B=$'\033[1m' MD_N=$'\033[0m'
+    fi
+  fi
+  (( cols < 22 )) && cols=22
+  (( cols > 48 )) && cols=48
+  MD_WIDTH=$((cols-2))
+}
+md_rule() {
+  local line
+  printf -v line '%*s' "$MD_WIDTH" ''
+  printf ' %s%s%s\n' "$MD_D" "${line// /-}" "$MD_N"
+}
+md_head() {
+  md_init
+  printf '\n %s%sM R D E B I A N%s\n' "$MD_C" "$MD_B" "$MD_N"
+  printf ' %sNETWORK CONTROL SYSTEM%s\n' "$MD_B" "$MD_N"
+  printf ' %sV%s / %s%s\n' "$MD_D" "$MD_VERSION" "$1" "$MD_N"
+  md_rule
+}
+md_section() {
+  printf '\n %s%s%s%s\n' "$MD_C" "$MD_B" "$1" "$MD_N"
+  md_rule
+}
+md_info() { printf ' %s%-12s%s %s\n' "$MD_D" "$1" "$MD_N" "$2"; }
+md_ok() { printf ' %s[ OK ]%s %s\n' "$MD_G" "$MD_N" "$1"; }
+md_warn() { printf ' %s[ !! ]%s %s\n' "$MD_Y" "$MD_N" "$1"; }
+md_fail() { printf ' %s[FAIL]%s %s\n' "$MD_R" "$MD_N" "$1" >&2; }
+md_item() { printf ' %s[%02d]%s %s\n' "$MD_C" "$1" "$MD_N" "$2"; }
+md_meter() {
+  local label="$1" pct="$2" i bar='' rest='' color="$MD_G" filled
+  [[ "$pct" =~ ^[0-9]+$ ]] || { md_info "$label" 'N/A'; return 0; }
+  (( pct > 100 )) && pct=100
+  if (( pct >= 90 )); then color="$MD_R"; elif (( pct >= 75 )); then color="$MD_Y"; fi
+  filled=$(((pct*12+50)/100))
+  for ((i=0;i<12;i++)); do
+    if ((i<filled)); then bar+='#'; else rest+='-'; fi
+  done
+  printf ' %s%-7s%s [%s%s%s%s%s] %3d%%\n' "$MD_D" "$label" "$MD_N" "$color" "$bar" "$MD_D" "$rest" "$MD_N" "$pct"
+}
+md_progress() {
+  local n="$1" i bar='' empty=''
+  for ((i=0;i<18;i++)); do
+    if ((i<n*2)); then bar+='='; else empty+='-'; fi
+  done
+  printf ' %s[%s%s]%s %d%% (%d/9)\n' "$MD_C" "$bar" "$empty" "$MD_N" "$((n*100/9))" "$n"
+}
+md_step() {
+  MD_STAGE="$1"
+  printf '\n %s%s[%02d/09] %s%s\n' "$MD_C" "$MD_B" "$1" "$2" "$MD_N"
+  md_progress "$(($1-1))"
+}
+md_done() { md_ok "$2"; md_progress "$1"; }
+md_run() {
+  local rc
+  if "$@" >> "$MD_LOG" 2>&1; then
+    return 0
+  else
+    rc=$?
+    md_fail "Command failed (exit $rc). See $MD_LOG"
+    tail -n 18 "$MD_LOG" >&2 || true
+    return "$rc"
+  fi
+}
+md_error() {
+  local code="$1" line="$2"
+  md_fail "Deployment stopped at stage $MD_STAGE (line $line, exit $code)"
+  if [[ -n "$MD_LOG" && -r "$MD_LOG" ]]; then
+    printf ' Log: %s\n' "$MD_LOG" >&2
+    tail -n 12 "$MD_LOG" >&2 || true
+  fi
+  printf ' Partial changes may remain. Review before retrying.\n' >&2
+}
+md_service() {
+  local svc="$1" title="$2" state
+  state=$(systemctl is-active "$svc" 2>/dev/null) || true
+  if [[ "$state" == active ]]; then md_ok "$title / ACTIVE"
+  else md_warn "$title / ${state:-UNKNOWN}"; fi
+}
+md_cert_info() {
+  local domain="$1" cert expires
+  if ! valid_domain "$domain"; then md_info 'TLS' 'Not configured'; return 0; fi
+  cert="/etc/letsencrypt/live/$domain/fullchain.pem"
+  if [[ ! -r "$cert" ]] || ! command -v openssl >/dev/null; then
+    md_warn 'TLS certificate unavailable'; return 0
+  fi
+  expires=$(openssl x509 -noout -enddate -in "$cert" 2>/dev/null) || expires='Unknown'
+  md_info 'TLS EXPIRES' "${expires#notAfter=}"
+  if ! openssl x509 -checkend 0 -noout -in "$cert" >/dev/null 2>&1; then
+    md_warn 'TLS expired or invalid'
+  elif ! openssl x509 -checkend 1209600 -noout -in "$cert" >/dev/null 2>&1; then
+    md_warn 'TLS expires within 14 days'
+  else
+    md_ok 'TLS certificate valid by date'
+  fi
+}
+md_dns() {
+  local domain="$1" addresses public answer
+  addresses=$(getent ahostsv4 "$domain" | awk '!seen[$1]++ {print $1}') || true
+  [[ -n "$addresses" ]] || { md_fail "No IPv4 DNS record for $domain"; return 1; }
+  md_info 'DOMAIN' "$domain"
+  while IFS= read -r answer; do md_info 'DNS A' "$answer"; done <<< "$addresses"
+  public=$(curl -4fsS --connect-timeout 3 --max-time 6 https://api.ipify.org 2>/dev/null) || public=''
+  if [[ -n "$public" ]]; then
+    md_info 'PUBLIC IPv4' "$public"
+    if [[ "$addresses" == "$public" ]]; then
+      md_ok 'DNS A matches public IPv4'
+    else
+      md_warn 'DNS differs from detected public IP (NAT/proxy possible).'
+      read -r -p ' Confirm correct DNS and inbound 80/443? [y/N]: ' answer || return 1
+      [[ "$answer" =~ ^[Yy]$ ]] || return 1
+    fi
+  else
+    md_warn 'Public IPv4 could not be detected; verify the DNS A record.'
+    read -r -p ' Confirm DNS points to this VPS? [y/N]: ' answer || return 1
+    [[ "$answer" =~ ^[Yy]$ ]] || return 1
+  fi
+  md_info 'ACME' 'Check A/AAAA and TCP 80'
+}
+md_panel() {
+  local domain='' total=0 valid=0 expired=0 traffic=0 mem disk
+  md_head 'SMART CONSOLE'
+  md_info 'NODE' "$(hostname)"
+  md_info 'CPU / LOAD' "$(nproc) vCPU / $(cut -d' ' -f1 /proc/loadavg)"
+  md_info 'UPTIME' "$(uptime -p 2>/dev/null || uptime)"
+  mem=$(awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} END{if(t>0)printf "%.0f",100*(t-a)/t}' /proc/meminfo)
+  disk=$(df -P / | awk 'NR==2 {gsub(/%/,"",$5);print $5}')
+  md_meter RAM "$mem"
+  md_meter DISK "$disk"
+  if [[ ! -r "$ENV_FILE" ]]; then
+    md_warn 'VPN not configured'
+    return 0
+  fi
+  domain=$(awk -F= '$1=="DOMAIN"{print substr($0,8);exit}' "$ENV_FILE" | tr -d "'\"")
+  md_section 'NETWORK & ACCOUNTS'
+  md_info 'DOMAIN' "${domain:-Unknown}"
+  if [[ -r "$DB_FILE" ]]; then
+    read -r total valid expired < <(awk -F '\t' -v today="$(date -u +%F)" 'NF>=3&&$1!="" {n++;if($3>=today)v++;else e++} END{print n+0,v+0,e+0}' "$DB_FILE")
+    md_info 'ACCOUNTS' "$total / $valid valid / $expired expired"
+  else md_info 'ACCOUNTS' 'Unavailable'; fi
+  if [[ -r "$USAGE_FILE" ]]; then
+    traffic=$(awk -F '\t' '{s+=$2} END{printf "%.0f",s+0}' "$USAGE_FILE")
+    md_info 'TRAFFIC' "$(format_bytes "$traffic") recorded"
+  else md_info 'TRAFFIC' 'Not yet recorded'; fi
+  md_section 'SERVICE HEALTH'
+  md_service xray 'XRAY CORE'
+  md_service nginx 'NGINX'
+  md_service fail2ban 'FAIL2BAN'
+  if command -v ufw >/dev/null && LC_ALL=C ufw status 2>/dev/null | grep -q '^Status: active'; then md_ok 'FIREWALL / ACTIVE'; else md_warn 'FIREWALL / not confirmed active'; fi
+  md_cert_info "$domain"
+}
+md_preflight() {
+  local answer virt
+  md_head 'SMART DEPLOYMENT'
   need_root
-  local email
-
-  [[ -r /etc/os-release ]] || die "Sistem operasi tidak dapat dikenal pasti."
-  # shellcheck disable=SC1091
+  if command -v pveversion >/dev/null 2>&1 || [[ -e /etc/pve/.version || -d /etc/pve/nodes ]]; then
+    die 'Proxmox host detected. Use a dedicated guest VPS, not the host.'
+  fi
+  [[ -r /etc/os-release ]] || die 'Cannot identify operating system.'
   . /etc/os-release
-  case "${ID:-}" in
-    ubuntu|debian) ;;
-    *) die "Hanya Ubuntu dan Debian disokong." ;;
+  case "${ID:-}:${VERSION_ID:-}" in
+    debian:11|debian:12|ubuntu:22.04|ubuntu:24.04) ;;
+    *) die 'Supported OS: Debian 11/12 or Ubuntu 22.04/24.04.' ;;
   esac
+  [[ -d /run/systemd/system ]] || die 'Systemd is required.'
+  [[ ! -e "$ENV_FILE" && ! -e "$MANAGER" ]] || die 'Existing MrDebian installation. Use the update command instead.'
+  md_ok 'Root privileges / verified'
+  md_ok "${PRETTY_NAME:-$ID} / supported"
+  md_ok 'Systemd / detected'
+  md_ok 'Existing MrDebian configuration / not found'
+  virt=$(systemd-detect-virt 2>/dev/null) || true
+  md_info 'VIRTUAL' "${virt:-unknown}"
+  if [[ "$virt" == lxc || "$virt" == openvz ]]; then
+    md_warn 'Container: confirm firewall capabilities and dedicated inbound ports.'
+  fi
+  if command -v ss >/dev/null && [[ -n "$(ss -H -ltn '( sport = :80 or sport = :443 or sport = :8080 )' 2>/dev/null)" ]]; then
+    md_warn 'Existing web listeners detected. This installer may replace their configuration.'
+  fi
+  md_warn 'Dedicated fresh VPS only. Nginx, Xray and UFW will be configured.'
+  read -r -p ' Begin deployment? [y/N]: ' answer || return 1
+  [[ "$answer" =~ ^[Yy]$ ]] || return 1
+}
 
-  read -r -p "Masukkan domain untuk TLS: " DOMAIN
-  [[ "${DOMAIN}" =~ ^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] ||
-    die "Format domain tidak sah."
-
-  read -r -p "Email Let's Encrypt (boleh kosong): " email
-  read -r -p "WS Path [/vless]: " WS_PATH
-  WS_PATH="${WS_PATH:-/vless}"
-  [[ "${WS_PATH}" == /* ]] || die "WS Path mesti bermula dengan /."
-
-  read -r -p "Address klien/CDN [${DOMAIN}]: " CLIENT_ADDRESS
-  CLIENT_ADDRESS="${CLIENT_ADDRESS:-${DOMAIN}}"
-
-  echo "Pastikan DNS ${DOMAIN} sudah menunjuk ke IP VPS."
-  read -r -p "Teruskan pemasangan? [y/N]: " confirm
-  [[ "${confirm}" =~ ^[Yy]$ ]] || die "Pemasangan dibatalkan."
-
+install_server() {
+  local email confirm ssh_port first_account started=$SECONDS
+  if ! md_preflight; then printf ' Deployment cancelled.\n'; return 0; fi
+  umask 077
+  MD_LOG=$(mktemp /var/log/mrdebian-install.XXXXXXXX.log)
+  trap 'md_error "$?" "$LINENO"' ERR
   export DEBIAN_FRONTEND=noninteractive
-  apt-get update
-  apt-get install -y curl ca-certificates unzip nginx certbot jq ufw
-  install_xray
+  md_info 'LOG' "$MD_LOG"
+  md_step 1 'UPDATE PACKAGE INDEX'
+  md_run apt-get update
+  md_done 1 'Package index updated'
+  md_step 2 'INSTALL DEPENDENCIES'
+  md_run apt-get install -y curl ca-certificates unzip nginx certbot jq ufw iproute2 openssl cron
+  md_done 2 'Dependencies installed'
+  md_step 3 'NETWORK CONFIGURATION'
+  read -r -p " Masukkan domain VPN : " DOMAIN
+  DOMAIN="${DOMAIN,,}"
+  valid_domain "$DOMAIN" || die 'Format domain tidak sah. Contoh: vpn.example.com'
+  md_dns "$DOMAIN" || die 'DNS not confirmed. Correct DNS and retry.'
+
+  read -r -p " Email SSL (optional): " email
+  read -r -p " WS path [/vless]    : " WS_PATH
+  WS_PATH="${WS_PATH:-/vless}"
+  [[ "$WS_PATH" =~ ^/[A-Za-z0-9._~/-]+$ && "$WS_PATH" != *..* && "$WS_PATH" != *//* && "$WS_PATH" != */ ]] || die 'Invalid WS path. Use /vless or a safe non-root path.'
+
+  read -r -p " Client [${DOMAIN}]: " CLIENT_ADDRESS
+  CLIENT_ADDRESS="${CLIENT_ADDRESS:-${DOMAIN}}"
+  [[ "$CLIENT_ADDRESS" =~ ^[A-Za-z0-9.-]+$ ]] || die 'Invalid client address.'
+  md_section 'DEPLOYMENT REVIEW'
+  md_info 'DOMAIN' "$DOMAIN"
+  md_info 'CLIENT' "$CLIENT_ADDRESS"
+  md_info 'WS PATH' "$WS_PATH"
+  md_info 'ENGINE' 'Xray + Nginx'
+  md_info 'TLS' "Let's Encrypt"
+  md_info 'PORTS' '80 / 443 / 8080'
+  md_warn 'Non-TLS transports do not provide TLS encryption.'
+  md_warn 'Check SSH access and provider firewall before proceeding.'
+  read -r -p " Start deployment? [y/N]: " confirm
+  if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
+    trap - ERR
+    md_warn 'Cancelled. Dependencies already installed.'
+    return 0
+  fi
+  md_done 3 'Network settings confirmed'
+  md_step 4 'DEPLOY XRAY CORE'
+  install_xray >> "$MD_LOG" 2>&1
+  command -v xray >/dev/null || die 'Xray executable missing after installation.'
+  md_done 4 'Xray Core installed'
+  md_step 5 'CONFIGURE NGINX & NETWORK'
 
   install -d -m 700 "${APP_DIR}"
   install -d -m 755 "${WEBROOT}"
-  touch "${DB_FILE}"
-  chmod 600 "${DB_FILE}"
+  touch "${DB_FILE}" "${USAGE_FILE}"
+  chmod 600 "${DB_FILE}" "${USAGE_FILE}"
 
   cat > "${ENV_FILE}" <<EOF
 DOMAIN='${DOMAIN}'
@@ -649,10 +899,17 @@ EOF
   systemctl enable --now nginx
   systemctl reload nginx
 
+  md_done 5 'Initial Nginx configuration active'
+  md_step 6 'PROVISION TLS CERTIFICATE'
+  if LC_ALL=C ufw status 2>/dev/null | grep -q '^Status: active'; then
+    ufw allow 80/tcp >/dev/null
+  fi
   local certbot_args=(
     certonly --webroot
     -w "${WEBROOT}"
     -d "${DOMAIN}"
+    --cert-name "${DOMAIN}"
+    --keep-until-expiring
     --non-interactive
     --agree-tos
   )
@@ -661,7 +918,9 @@ EOF
   else
     certbot_args+=(--register-unsafely-without-email)
   fi
-  certbot "${certbot_args[@]}"
+  md_run certbot "${certbot_args[@]}"
+  md_done 6 'TLS certificate available'
+  md_step 7 'ACTIVATE VPN SERVICES'
 
   cat > "${NGINX_SITE}" <<EOF
 server {
@@ -794,74 +1053,109 @@ EOF
   systemctl restart xray
   systemctl reload nginx
 
+  systemctl enable --now cron
+  md_done 7 'VPN services and scheduled jobs configured'
+  md_step 8 'FIREWALL & SSH PROTECTION'
+  ssh_port="${SSH_CONNECTION:-}"
+  ssh_port="${ssh_port##* }"
+  if [[ "$ssh_port" =~ ^[0-9]+$ ]]; then ufw allow "$ssh_port/tcp" >/dev/null; fi
+  if command -v sshd >/dev/null; then
+    while IFS= read -r ssh_port; do
+      if [[ "$ssh_port" =~ ^[0-9]+$ ]]; then ufw allow "$ssh_port/tcp" >/dev/null; fi
+    done < <(sshd -T 2>/dev/null | awk '$1=="port"{print $2}')
+  fi
   ufw allow OpenSSH >/dev/null
   ufw allow 80/tcp >/dev/null
   ufw allow 443/tcp >/dev/null
   ufw allow 8080/tcp >/dev/null
   ufw --force enable >/dev/null
-  install_fail2ban
-
-  echo -e "${green}Pemasangan TLS berjaya.${reset}"
-  echo "Jalankan menu menggunakan: menu"
-  echo "Atau gunakan: vless-manager"
-  add_user
+  install_fail2ban >> "$MD_LOG" 2>&1
+  md_done 8 'Firewall and SSH protection configured'
+  md_step 9 'VERIFY DEPLOYMENT'
+  local service
+  for service in xray nginx fail2ban cron; do
+    md_service "$service" "$service"
+    systemctl is-active --quiet "$service" || die "Service check failed: $service"
+  done
+  nginx -t
+  openssl x509 -checkend 0 -noout -in "/etc/letsencrypt/live/$DOMAIN/fullchain.pem" >/dev/null || die 'TLS certificate invalid.'
+  LC_ALL=C openssl x509 -checkhost "$DOMAIN" -noout -in "/etc/letsencrypt/live/$DOMAIN/fullchain.pem" | grep -Fq 'does match certificate' || die 'TLS hostname mismatch.'
+  md_run curl --noproxy '*' --resolve "$DOMAIN:443:127.0.0.1" --max-time 10 -fsS "https://$DOMAIN/" -o /dev/null
+  md_done 9 'Local service and HTTPS checks passed'
+  trap - ERR
+  md_section 'DEPLOYMENT COMPLETE'
+  md_info 'DOMAIN' "$DOMAIN"
+  md_info 'ELAPSED' "$((SECONDS-started)) seconds"
+  md_info 'CONSOLE' 'menu'
+  md_cert_info "$DOMAIN"
+  md_warn 'Verify public HTTPS and VPN connection from an external client.'
+  read -r -p " Create first VPN account? [Y/n]: " first_account || return 0
+  if [[ ! "$first_account" =~ ^[Nn]$ ]]; then add_user; fi
 }
 
 menu() {
+  local choice
   while true; do
-    clear
-    echo "======================================"
-    echo " VLESS WebSocket TLS Manager"
-    echo "======================================"
-    if [[ ! -f "${ENV_FILE}" ]]; then
-      echo " 1. Install server dari kosong"
-      echo " 0. Keluar"
+    if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then clear || true; fi
+    md_panel
+    md_section 'MANAGEMENT'
+    if [[ ! -f "$ENV_FILE" ]]; then
+      md_item 1 'Install new VPN server'
+      md_item 0 'Exit'
     else
-      echo " 1. Add User"
-      echo " 2. Delete User"
-      echo " 3. List User"
-      echo " 4. Papar Link User"
-      echo " 5. Padam Akaun Tamat Tempoh"
-      echo " 6. Restart Service"
-      echo " 7. Tukar Domain + Pasang SSL"
-      echo " 8. Pasang / Perbaharui Sijil SSL"
-      echo " 9. Status Fail2ban SSH"
-      echo " 0. Keluar"
+      printf ' %sACCOUNT CONTROL%s\n' "$MD_D" "$MD_N"
+      md_item 1 'Create account'
+      md_item 2 'Delete account'
+      md_item 3 'Account overview & usage'
+      md_item 4 'Connection links'
+      md_item 5 'Purge expired accounts'
+      printf '\n %sNETWORK & SECURITY%s\n' "$MD_D" "$MD_N"
+      md_item 6 'Restart VPN services'
+      md_item 7 'Install / change domain + TLS'
+      md_item 8 'Install / renew SSL certificate'
+      md_item 9 'SSH security / Fail2ban'
+      md_item 10 'System & service status'
+      md_item 0 'Exit'
     fi
-    echo "======================================"
-    read -r -p "Pilihan: " choice
-
-    if [[ ! -f "${ENV_FILE}" ]]; then
-      case "${choice}" in
+    md_rule
+    read -r -p " MRDEBIAN > Select: " choice || return 0
+    if [[ "$choice" =~ ^0[0-9]$ ]]; then choice="${choice:1}"; fi
+    if [[ ! -f "$ENV_FILE" ]]; then
+      case "$choice" in
         1) install_server ;;
-        0) exit 0 ;;
-        *) echo "Pilihan tidak sah." ;;
+        0) return 0 ;;
+        *) md_warn 'Invalid choice' ;;
       esac
     else
-      case "${choice}" in
+      case "$choice" in
         1) add_user ;;
         2) delete_user ;;
         3) list_users ;;
         4) show_user_link ;;
-        5) purge_expired; echo "Pembersihan selesai." ;;
-        6)
-          collect_usage || true
-          systemctl restart xray nginx
-          echo "Servis telah dimulakan semula."
-          ;;
+        5) purge_expired; md_ok 'Expired accounts cleanup completed' ;;
+        6) collect_usage || true; systemctl restart xray nginx; md_ok 'Services restarted' ;;
         7) change_domain ;;
         8) manage_certificate ;;
         9) fail2ban_status ;;
-        0) exit 0 ;;
-        *) echo "Pilihan tidak sah." ;;
+        10) md_panel ;;
+        0) return 0 ;;
+        *) md_warn 'Invalid choice' ;;
       esac
     fi
-    read -r -p "Tekan Enter untuk kembali ke menu..." _
+    read -r -p ' Press Enter to return...' _ || return 0
   done
 }
 
+case "${1:-}" in
+  --version|-V) printf 'MrDebian Smart Installer %s\n' "$MD_VERSION"; exit 0 ;;
+  --help|-h) printf 'MrDebian V%s\nUsage: bash install.sh [install|menu|update|status|domain|ssl|add|delete|list|link|purge|collect|rebuild|fail2ban-install|fail2ban-status]\n' "$MD_VERSION"; exit 0 ;;
+esac
 need_root
-case "${1:-menu}" in
+default_action=menu
+if [[ ! -e "$ENV_FILE" && "$(basename "$0")" != menu && "$(basename "$0")" != vless-manager ]]; then
+  default_action=install
+fi
+case "${1:-$default_action}" in
   install) install_server ;;
   add) add_user ;;
   delete) delete_user ;;
@@ -875,7 +1169,8 @@ case "${1:-menu}" in
   update) update_manager ;;
   fail2ban-install) install_fail2ban ;;
   fail2ban-status) fail2ban_status ;;
+  status) md_panel ;;
   menu) menu ;;
-  *) die "Arahan: $0 [install|add|delete|list|link|purge|collect|rebuild|domain|ssl|update|fail2ban-install|fail2ban-status|menu]" ;;
+  *) die "Arahan: $0 [install|add|delete|list|link|purge|collect|rebuild|domain|ssl|update|fail2ban-install|fail2ban-status|status|menu]" ;;
 esac
 

@@ -144,6 +144,30 @@ format_bytes() {
   }'
 }
 
+# Keep configuration private while granting the actual systemd service group read access.
+xray_config_permissions() {
+  local config="$1" service_user service_group
+  service_user="$(systemctl show xray.service -p User --value)"
+  service_user="${service_user:-root}"
+  service_group="$(systemctl show xray.service -p Group --value)"
+  if [[ -z "$service_group" ]]; then
+    service_group="$(id -gn "$service_user")" || die "Cannot resolve Xray service group."
+  fi
+  getent group "$service_group" >/dev/null || die "Xray service group not found."
+  chown "root:$service_group" "$(dirname "$XRAY_CONFIG")" "$config"
+  chmod 750 "$(dirname "$XRAY_CONFIG")"
+  chmod 640 "$config"
+}
+
+xray_restart_checked() {
+  systemctl restart xray
+  sleep 3
+  if ! systemctl is-active --quiet xray; then
+    journalctl -u xray -n 25 --no-pager >&2 || true
+    die "Xray service failed; inspect the journal above."
+  fi
+}
+
 rebuild_xray() {
   load_env
   local clients='[]'
@@ -163,7 +187,7 @@ rebuild_xray() {
     )"
   done < "${DB_FILE}"
 
-  install -d -m 755 "$(dirname "${XRAY_CONFIG}")"
+  mkdir -p "$(dirname "${XRAY_CONFIG}")"
   jq -n \
     --argjson clients "${clients}" \
     --arg path "${WS_PATH}" \
@@ -254,8 +278,9 @@ rebuild_xray() {
     }' > "${config_tmp}"
 
   xray run -test -config "${config_tmp}"
+  xray_config_permissions "${config_tmp}"
   mv "${config_tmp}" "${XRAY_CONFIG}"
-  systemctl restart xray
+  xray_restart_checked
 }
 
 make_link() {
@@ -539,6 +564,10 @@ update_manager() {
   fi
   ln -sfn "${MANAGER}" /usr/local/bin/menu
   install_renewal_hook
+  if [[ -f "$XRAY_CONFIG" ]]; then
+    xray_config_permissions "$XRAY_CONFIG"
+    xray_restart_checked
+  fi
   install_fail2ban
   echo "Menu dikemas kini. Jalankan: menu"
 }
@@ -590,7 +619,7 @@ show_user_link() {
 
 
 # MRDEBIAN SMART VPN / V4 - terminal interface and deployment helpers.
-MD_VERSION=4.0.0
+MD_VERSION=4.0.1
 MD_C='' MD_G='' MD_Y='' MD_R='' MD_D='' MD_B='' MD_N=''
 MD_WIDTH=36 MD_STAGE=0 MD_LOG=''
 md_init() {
@@ -1050,7 +1079,7 @@ EOF
   rebuild_xray
   nginx -t
   systemctl enable xray nginx
-  systemctl restart xray
+  xray_restart_checked
   systemctl reload nginx
 
   systemctl enable --now cron
